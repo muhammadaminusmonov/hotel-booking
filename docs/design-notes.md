@@ -118,3 +118,20 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Checks: 14 tests passed (8 behaviour + 6 API), then "Contracts: 3 kept, 0 broken" → 17 green. Demo: the same nine lines. Race: still "Double booking!" (P09 fixes it).
 - Measurements, 1,000 searches for 12–14 Nov: no cache 2,000 queries, p95 3.8 ms; cache-aside 2 queries, 999 hits, p95 0.9 ms.
 - Stale result: with invalidation off, the search kept showing R7 after Maya booked it (Omar still got 409). With invalidation on, the next search showed R8 only.
+
+# P09 design notes
+
+## Before
+- Checks: 14 tests, then "Contracts: 3 kept, 0 broken" (17 green). docs/l05-notes.md is not written: L05 is not published on the course site yet.
+
+## What changed
+- Ids come from the PostgreSQL sequence reservation_ids (next_reservation_id in the store contract); counting the rows was a second race hiding the first.
+- The store contract now promises that save refuses an overlap (OverlapRejected). The list store keeps it with a lock; PostgreSQL keeps it with the exclusion constraint reservations_no_overlap, which the store recognises by name (any other IntegrityError is re-raised).
+- The INSERT runs inside a SAVEPOINT, so a refused INSERT does not spoil the rest of the request's transaction.
+- HOTEL_SLOW_STEP (seconds between check and save) and HOTEL_PORT (second instance) in main.py.
+
+## After
+- Checks: 16 tests (8 behaviour + 8 API), then "Contracts: 3 kept, 0 broken" → 19 green. --race now prints "Only one guest has R7."
+- Race tool: before the constraint, 2 × 201 with one instance (R104, R105) and with two (R106, R107); after it, one 201 and one 409 with one instance and with two, and exactly one confirmed row.
+- Guard-row lock: the loser waited 0.91 s. Version check: nobody waited, the loser ran its check twice.
+- A direct INSERT in psql is refused by reservations_no_overlap. The constraint only switched on after R107 was cancelled.
