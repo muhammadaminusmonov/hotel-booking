@@ -1,1 +1,1 @@
-"""Hotel booking app after P06: a modular monolith with four modules (rooms, reservations, payments, notifications)."""
+"""Hotel booking app after P07: four modules (rooms, reservations, payments, notifications) behind an HTTP API (api.py), with reservations in PostgreSQL."""

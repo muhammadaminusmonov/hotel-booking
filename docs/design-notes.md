@@ -72,3 +72,33 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Tests: 8 passed, plus 3 border contracts kept (11 green) — same 8 tests as Before.
 - Demo: the same nine lines as Before (compared line by line).
 - Race: still double-booked, as Before ("Double booking!"); P09 fixes it.
+
+# P07 design notes
+
+## Before
+- Checks: 8 tests passed, then "Contracts: 3 kept, 0 broken" (11 green).
+- docs/l04-notes.md holds the three L04 answers; its first line, the peak (3.33 searches a second), is where docs/capacity.md starts.
+
+## API decisions
+- Order of the free rooms: they come sorted as text by room number, so R10 comes before R7. The `after` cursor is compared as text too, so paging never skips or repeats a room.
+- What a client compares: only `title` (Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound). `detail` is a sentence for people and we may reword it without breaking any client.
+- Room type: not a fixed list in the API. It is data from the rooms table (Standard, Deluxe today), so a new type such as Suite needs no change to the contract.
+
+## API tests
+- GET /rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14 → 200 and the exact body with R7 Standard and R8 Deluxe, next null.
+- POST Maya R7 12–14 Nov → 201 {"id":"R101","status":"Confirmed","notificationFailed":false}; then POST Omar R7 13–15 Nov → 409 Unavailable.
+- POST with checkIn = checkOut = 2026-11-15 → 400 InvalidDates as application/problem+json.
+- POST Maya, then DELETE /reservations/R101 twice → 204, then 404 NotFound.
+- Broken on purpose: 409 changed to 201 in the second test → "AssertionError: 201 != 409", 1 failure; changed back.
+
+## Where the new code lives
+- hotel_booking/api.py is outside the four modules and imports only their public contracts, so the 3 border checks still pass.
+- PostgresRoomCatalog (rooms/internal.py) and PostgresReservationStore (reservations/internal.py) are internal code; only main.py names them.
+- BookingService is unchanged: it still talks to the ReservationStore promise, so swapping the list for PostgreSQL needed no edit to the booking rule (the dependency inversion from P04 paying off).
+- One request = one unit of work: main.py opens a session, builds a store and a BookingService for it, and calls save_changes (UPDATE + commit) when the endpoint is done.
+- Port 5432 is taken on this laptop by a PostgreSQL installed outside Docker, so docker-compose.yml publishes `${HOTEL_DB_PORT:-5432}` and we run with HOTEL_DB_PORT=5433. The default is still 5432.
+
+## After
+- Checks: 12 tests passed (8 behaviour + 4 API), then "Contracts: 3 kept, 0 broken" → 15 green. Demo: the same nine lines as P06. Race: still "Double booking!" (P09 fixes it).
+- Seven answers: all seven requests in docs/api-check.md answered exactly as expected (200, 201, 409, 400, 200, 204, 404).
+- Restart check: Maya booked R7 again (201 R102), the app was stopped and started, and the search showed only R8 free; psql shows R101 Cancelled and R102 Confirmed.

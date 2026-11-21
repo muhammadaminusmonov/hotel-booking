@@ -1,0 +1,16 @@
+# The hotel booking app's database. Start: docker compose up -d   Stop: docker compose down
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: hotel
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel       # for your laptop only
+    ports:
+      - "${HOTEL_DB_PORT:-5432}:5432"   # HOTEL_DB_PORT=5433 only if 5432 is taken on your laptop
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro   # runs once, on the first start
+      - hotel-data:/var/lib/postgresql                          # the data survives a restart
+
+volumes:
+  hotel-data:
