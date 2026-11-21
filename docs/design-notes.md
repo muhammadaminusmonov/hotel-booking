@@ -135,3 +135,28 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Race tool: before the constraint, 2 × 201 with one instance (R104, R105) and with two (R106, R107); after it, one 201 and one 409 with one instance and with two, and exactly one confirmed row.
 - Guard-row lock: the loser waited 0.91 s. Version check: nobody waited, the loser ran its check twice.
 - A direct INSERT in psql is refused by reservations_no_overlap. The constraint only switched on after R107 was cancelled.
+
+# P10 design notes
+
+## Before
+- Checks: 16 tests, then "Contracts: 3 kept, 0 broken" (19 green).
+
+## Choosing the concurrency model (details in ADR-004)
+- Actor: rejected, the work needs no per-room mailbox, and serialising bookings per room would move the booking rule out of the database (ADR-003).
+- Reactive pipeline: rejected, there is only one stage.
+- Fork–join: rejected, nobody waits for the email, and it is not part of the booking.
+- Structured concurrency: rejected, the email must outlive the request that caused it.
+- Software transactional memory: rejected, there is no shared state to compose.
+- Kept: a bounded queue with one worker, because the work is one stage, nobody waits for it, and it needs a limit.
+- What it still cannot do: survive the process dying. Queued emails are lost on kill -9 (transactional outbox, P17).
+
+## Where the new code lives
+- notifications/internal.py: EmailNotificationSender(send_seconds), QueuedNotificationSender (bounded queue.Queue, worker threads, counters, close with drain).
+- notifications/__init__.py: NotificationCounts, so api.py reads the counters through the contract, never the internal code.
+- main.py: HOTEL_EMAIL_SECONDS, HOTEL_QUEUE_CAPACITY (10), HOTEL_WORKERS (1); drains the queue when uvicorn stops.
+
+## After
+- Checks: 19 tests (8 behaviour + 8 API + 3 queue), then "Contracts: 3 kept, 0 broken" → 22 green.
+- Email inside the request: 30 bookings 30.5 s, slowest 1.03 s. With the queue: one booking 18 ms; 30 bookings 0.1 s.
+- Bound 10: accepted 11, rejected 19, queued 10; eleven seconds later completed 11, queued 0.
+- Polite stop drained 22 waiting emails (31 accepted = 31 completed); without the drain 7 of 11 were left queued at exit.

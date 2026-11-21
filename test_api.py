@@ -1,8 +1,10 @@
-"""The eight API tests: HTTP in, HTTP out, with the reservations in a list and the cache in a dictionary.
+"""The eight API tests (HTTP in, HTTP out, with the reservations in a list and the cache in a dictionary),
+and the three tests of the confirmation queue (P10).
 
 Run them with the other tests from the hotel-booking folder:  python -m unittest -v
 """
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from datetime import date
@@ -11,7 +13,8 @@ from fastapi.testclient import TestClient
 
 from hotel_booking.api import CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications import Confirmation
+from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingService, DateRange, Guest, OverlapRejected, Reservation
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -137,6 +140,66 @@ class ApiTests(unittest.TestCase):
         with self.assertRaises(OverlapRejected):
             store.save(overlapping)
         self.assertEqual(1, store.count_confirmed(R7, stay))
+
+
+class NotificationQueueTests(unittest.TestCase):
+    """P10: the confirmation email leaves the request, through a bounded queue."""
+
+    @staticmethod
+    def _confirmation(number: int) -> Confirmation:
+        return Confirmation(f"R{101 + number}", "maya@example.com", "R7", date(2026, 12, 1), date(2026, 12, 2))
+
+    def test_a_booking_does_not_wait_for_a_slow_confirmation(self):
+        """The whole point of the queue: a one-second email must not cost the guest a second."""
+        slow = EmailNotificationSender(send_seconds=1)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        self.addCleanup(notifications.close, False)
+
+        started = time.monotonic()
+        notifications.send_confirmation(self._confirmation(1))
+        handed_over = time.monotonic() - started
+
+        self.assertLess(handed_over, 0.1, "handing the email to the queue must be immediate")
+        self.assertEqual(0, slow.sent, "and the email has not been sent yet")
+        self.assertEqual(1, notifications.counts().accepted)
+
+    def test_a_burst_larger_than_the_bound_is_refused_and_counted(self):
+        """Thirty confirmations into a queue of ten.
+
+        The exact split depends on whether the worker got a turn during the burst, which differs
+        between runtimes and between runs, so what is asserted here is what the bound actually
+        promises rather than a number."""
+        notifications = QueuedNotificationSender(EmailNotificationSender(send_seconds=1),
+                                                 capacity=10, workers=1)
+        self.addCleanup(notifications.close, False)
+
+        for number in range(30):
+            notifications.send_confirmation(self._confirmation(number))
+
+        counts = notifications.counts()
+        self.assertEqual(30, counts.accepted + counts.rejected, "every confirmation is accounted for")
+        self.assertLessEqual(counts.queued, 10, "the queue never grows past its bound")
+        self.assertGreater(counts.rejected, 0, "and the bound really did refuse some")
+        # Not an equality: a worker may be part-way through sending one job, so it is neither
+        # queued nor completed yet. At most one per worker can be in flight.
+        in_flight = counts.accepted - counts.completed - counts.queued
+        self.assertGreaterEqual(in_flight, 0)
+        self.assertLessEqual(in_flight, 1, "at most one job per worker can be in flight")
+
+    def test_a_drained_shutdown_finishes_everything_it_accepted(self):
+        """accepted == completed and nothing left queued, which is what "owes nobody an email" means."""
+        slow = EmailNotificationSender(send_seconds=0.02)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        for number in range(10):
+            notifications.send_confirmation(self._confirmation(number))
+
+        notifications.close(drain=True)
+
+        counts = notifications.counts()
+        self.assertEqual(10, counts.accepted)
+        self.assertEqual(10, counts.completed)
+        self.assertEqual(0, counts.queued)
+        self.assertEqual(10, slow.sent)
 
 
 if __name__ == "__main__":
