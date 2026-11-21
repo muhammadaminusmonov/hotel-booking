@@ -102,3 +102,19 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Checks: 12 tests passed (8 behaviour + 4 API), then "Contracts: 3 kept, 0 broken" → 15 green. Demo: the same nine lines as P06. Race: still "Double booking!" (P09 fixes it).
 - Seven answers: all seven requests in docs/api-check.md answered exactly as expected (200, 201, 409, 400, 200, 204, 404).
 - Restart check: Maya booked R7 again (201 R102), the app was stopped and started, and the search showed only R8 free; psql shows R101 Cancelled and R102 Confirmed.
+
+# P08 design notes
+
+## Cache rule
+- Booking never reads the cache: POST and DELETE ask PostgreSQL through BookingService; only GET /rooms/availability uses Redis.
+
+## Where the new code lives
+- hotel_booking/api.py: Stats (the four counters of GET /stats, behind a lock) and CountingReservationStore (adds 1 for every store call, then passes it on: the decorator idea from P04).
+- hotel_booking/api_cache.py: AvailabilityCache, the key availability:v{version}:{checkIn}:{checkOut}, TTL 30 s. It talks to Redis through KeyValueStore (GET, SET with TTL, INCR), so the API tests use a dictionary instead of Redis.
+- main.py connects to Redis (HOTEL_REDIS_PORT, default 6379) and stops at start-up if Redis does not answer.
+- The version is raised only after the unit of work, when the booking or cancel is already saved.
+
+## After
+- Checks: 14 tests passed (8 behaviour + 6 API), then "Contracts: 3 kept, 0 broken" → 17 green. Demo: the same nine lines. Race: still "Double booking!" (P09 fixes it).
+- Measurements, 1,000 searches for 12–14 Nov: no cache 2,000 queries, p95 3.8 ms; cache-aside 2 queries, 999 hits, p95 0.9 ms.
+- Stale result: with invalidation off, the search kept showing R7 after Maya booked it (Omar still got 409). With invalidation on, the next search showed R8 only.
