@@ -1,9 +1,11 @@
-# The hotel booking app's database, its replica and the cache. Start: docker compose up -d   Stop: docker compose down
+# The hotel booking app's database, its replica, the payments database and the cache.
+# Start: docker compose up -d   Stop: docker compose down
 services:
   db:
     image: postgres:18
     # P12: pg_hba.conf lets the replica in; the slot keeps at most 1 GB of changes for a stopped replica.
-    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
+    # P12b: up to 10 prepared transactions at a time. The default is 0, which refuses PREPARE TRANSACTION.
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -21,6 +23,7 @@ services:
     user: postgres
     environment:
       PGPASSWORD: hotel
+    # P12b: a replica must allow at least as many prepared transactions as db, or it stops replaying.
     command:
       - bash
       - -c
@@ -31,7 +34,7 @@ services:
             echo "waiting for db..."; rm -rf "$$PGDATA"; sleep 1
           done
         fi
-        exec postgres
+        exec postgres -c max_prepared_transactions=10
     ports:
       - "${HOTEL_REPLICA_PORT:-5433}:5432"   # on this laptop: HOTEL_DB_PORT=5433 HOTEL_REPLICA_PORT=5434
     depends_on:
@@ -43,6 +46,24 @@ services:
     volumes:
       - replica-data:/var/lib/postgresql
 
+  # P12b: the payments database - not a copy of db, a different database that commits on its own.
+  payments:
+    image: postgres:18
+    command: postgres -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel       # for your laptop only
+    ports:
+      - "${HOTEL_PAYMENTS_PORT:-5434}:5432"   # on this laptop: HOTEL_PAYMENTS_PORT=5436
+    healthcheck:
+      test: pg_isready -U hotel -d payments
+      interval: 1s
+      retries: 120
+    volumes:
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/payments.sql:ro   # runs once, on the first start
+      - payments-data:/var/lib/postgresql
+
   cache:
     image: redis:8
     ports:
@@ -51,3 +72,4 @@ services:
 volumes:
   hotel-data:
   replica-data:
+  payments-data:

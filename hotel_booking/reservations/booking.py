@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
+from hotel_booking.payments import PaymentService, PaymentStatus
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
+
+# P12b: what a booking takes from the guest's account, per night, in euros. The deposit is not given
+# back when a guest cancels: that is the hotel's rule (docs/adr-007-two-phase-commit.md).
+DEPOSIT_PER_NIGHT = Decimal(120)
 
 
 class OverlapRejected(Exception):
@@ -61,12 +67,13 @@ class BookingResult:
 
 
 class BookingService:
-    """Owns the booking rule. Uses only the public contracts of Rooms and Notifications."""
+    """Owns the booking rule. Uses only the public contracts of Rooms, Payments and Notifications."""
 
-    def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender,
-                 slow_step_seconds: float = 0) -> None:
+    def __init__(self, rooms: list[Room], store: ReservationStore, payments: PaymentService,
+                 notifications: NotificationSender, slow_step_seconds: float = 0) -> None:
         self.rooms = rooms
         self.store = store
+        self.payments = payments
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
 
@@ -82,6 +89,14 @@ class BookingService:
         time.sleep(self.slow_step_seconds)  # 0 normally; the race tool makes this step slow
 
         reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
+        # P12b: the deposit comes before the save, so a guest who cannot pay leaves nothing behind -
+        # in a list in memory as well as in PostgreSQL. In PostgreSQL the two writes are in two
+        # databases, and the unit of work in main.py commits them both or neither.
+        paid = self.payments.take_deposit(reservation.id, guest.email, DEPOSIT_PER_NIGHT * stay.nights())
+        if paid == PaymentStatus.DECLINED:
+            return BookingResult("DepositDeclined")
+        if paid == PaymentStatus.UNAVAILABLE:
+            return BookingResult("PaymentsUnavailable")
         try:
             self.store.save(reservation)
         except OverlapRejected:

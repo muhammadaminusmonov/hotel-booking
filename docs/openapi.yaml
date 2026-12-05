@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.4.0
+  version: 1.5.0
   description: Search free rooms, book a room, cancel a reservation, and see what the searches cost.
 servers:
   - url: http://localhost:5080
@@ -79,6 +79,12 @@ paths:
         "409":
           $ref: "#/components/responses/Problem"
           description: Unavailable when the room is booked for at least one night of the stay.
+        "402":
+          $ref: "#/components/responses/Problem"
+          description: DepositDeclined when the guest's account cannot pay the deposit, 120 EUR a night. Nothing is booked and nothing is taken.
+        "503":
+          $ref: "#/components/responses/Problem"
+          description: NotBooked when the payments database did not answer, or the two databases could not both promise to commit. Nothing is booked and nothing is taken; the same request can be sent again.
         "422":
           $ref: "#/components/responses/Problem"
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different request.
@@ -190,8 +196,8 @@ components:
       properties:
         title:
           type: string
-          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused]
-          description: The error's name. Clients compare this value; detail is for people.
+          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked]
+          description: The error's name. Clients compare this value; detail is for people. New titles can be added in a later version, so treat a title you do not know as a generic error for its status code.
         status: { type: integer }
         detail: { type: string }
     Stats:

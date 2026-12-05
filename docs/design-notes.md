@@ -203,3 +203,22 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Checks: 27 tests, then "Contracts: 3 kept, 0 broken" (30 green).
 - Live, replay paused: booking R102 with the cookie -> 200 from primary; without the cookie -> 404 from replica; with the cookie 6 s later -> 404 from replica. Measurements and the two stop experiments in docs/replica-lag.md.
 - Local setup note: Docker is not installed on this laptop right now, so P12 ran on two local PostgreSQL 16 servers (primary 5433, replica 5435) and a small Redis stand-in. The compose file is written as the practice gives it but was not started here.
+
+# P12b design notes
+
+## Before
+- Checks: 27 tests, then "Contracts: 3 kept, 0 broken" (30 green).
+
+## What changed
+- A booking takes a deposit, 120 EUR a night (DateRange.nights), through the Payments contract (take_deposit now gets the guest's email; new status Unavailable). Taken after the id and before the save, so a guest who cannot pay leaves nothing behind.
+- payments/internal.py: InMemoryPaymentService (tests, demo, race) and PostgresPaymentService (conditional UPDATE of the account, then the payment row, in the request's payments transaction). SimulatedPaymentService is gone.
+- hotel_booking/api_commit.py: TwoPhaseCommit, PostgresParticipant, PostgresDecisionLog. The coordinator has its own small connection pools, because COMMIT PREPARED cannot run inside a transaction and must never wait for a connection a request holds.
+- main.py: the payments engine (2 s connect timeout), and the unit of work: non-2xx rolls back both; 2xx without a deposit commits the hotel database alone; 2xx with a deposit goes through the coordinator. HOTEL_CRASH_BETWEEN_PHASES=1 kills the app after the decision.
+- New answers: 402 DepositDeclined, 503 NotBooked. docs/openapi.yaml 1.5.0.
+- db/payments.sql (accounts, payments), the decisions table in db/init.sql, the payments service in docker-compose.yml, max_prepared_transactions=10 on db, replica and payments. tools/commit_cost.py.
+
+## After
+- Checks: 31 tests, then "Contracts: 3 kept, 0 broken" (34 green).
+- Live: nora-r8 201 (R101), ali-r7 402, payments stopped -> maya-r8 503 in 4 ms, started -> 201 (R104). Three decisions, three payments, nothing prepared on either side.
+- By hand, the coordinator killed between phases, and the cost: docs/two-databases.md and docs/two-phase-cost.md.
+- Local setup: payments database on port 5436 (HOTEL_PAYMENTS_PORT=5436), since 5434 is used by the replica on this laptop.
