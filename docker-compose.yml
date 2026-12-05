@@ -1,4 +1,4 @@
-# The hotel booking app's database, its replica, the payments database and the cache.
+# The hotel booking app's database, its replica, the payments database, the cache and the broker.
 # Start: docker compose up -d   Stop: docker compose down
 services:
   db:
@@ -69,7 +69,22 @@ services:
     ports:
       - "${HOTEL_REDIS_PORT:-6379}:6379"   # P08: copies of search answers, nothing that must survive
 
+  # P12c: the message broker. A second Redis, kept apart from the cache: the cache may forget, the
+  # broker may not. appendfsync always: a note is on disk before Redis says it has it.
+  broker:
+    image: redis:8
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "${HOTEL_BROKER_PORT:-6380}:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 1s
+      retries: 30
+    volumes:
+      - broker-data:/data
+
 volumes:
   hotel-data:
   replica-data:
   payments-data:
+  broker-data:

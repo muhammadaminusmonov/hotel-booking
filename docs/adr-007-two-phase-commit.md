@@ -1,6 +1,6 @@
 # ADR-007: A booking and its deposit commit together, with two-phase commit
 
-- Status: accepted
+- Status: Superseded by ADR-008
 - Date: 2026-12-05
 - Supersedes: nothing. Builds on ADR-003 (the booking rule) and ADR-005 (safe retry).
 

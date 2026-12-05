@@ -32,24 +32,51 @@ class Guest:
 
 
 class ReservationStatus(Enum):
+    # P12c: held while the saga is still taking the deposit and asking the front desk. Not booked yet,
+    # but the room is held: nobody else can book those nights until it is Confirmed or Cancelled.
+    PENDING = "Pending"
     CONFIRMED = "Confirmed"
     CANCELLED = "Cancelled"
 
 
+# The statuses that hold a room. Pending is the semantic lock: the database does not know what it
+# means, so every query that asks "is this room free?" has to count it.
+HOLDS_THE_ROOM = (ReservationStatus.PENDING, ReservationStatus.CONFIRMED)
+
+
 class Reservation:
-    def __init__(self, reservation_id: str, guest: Guest, room: Room, stay: DateRange) -> None:
+    def __init__(self, reservation_id: str, guest: Guest, room: Room, stay: DateRange,
+                 status: ReservationStatus = ReservationStatus.PENDING) -> None:
         self.id = reservation_id
         self.guest = guest
         self.room = room
         self.stay = stay
-        self.status = ReservationStatus.CONFIRMED
+        self.status = status
+        # P12c Step 5: what the guest asked for (None: nothing), and one counter per machine that changed it.
+        self.special_request: str | None = None
+        self.version: dict[str, int] = {}
 
-    # A reservation blocks a request when it is still Confirmed for the same room and shares a night.
+    # A reservation blocks a request when it holds the same room and shares a night.
     def blocks(self, room: Room, stay: DateRange) -> bool:
-        return self.status == ReservationStatus.CONFIRMED and self.room == room and self.stay.overlaps(stay)
+        return self.status in HOLDS_THE_ROOM and self.room == room and self.stay.overlaps(stay)
+
+    def confirm(self) -> bool:
+        """P12c: the saga's last step. Only a held reservation can be confirmed."""
+        if self.status != ReservationStatus.PENDING:
+            return False
+        self.status = ReservationStatus.CONFIRMED
+        return True
+
+    def release(self) -> bool:
+        """P12c: the saga decided "not booked", so the held room is let go."""
+        if self.status != ReservationStatus.PENDING:
+            return False
+        self.status = ReservationStatus.CANCELLED
+        return True
 
     def cancel(self) -> bool:
-        if self.status == ReservationStatus.CANCELLED:
+        """The guest's own cancel: only a Confirmed reservation."""
+        if self.status != ReservationStatus.CONFIRMED:
             return False
         self.status = ReservationStatus.CANCELLED
         return True

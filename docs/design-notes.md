@@ -222,3 +222,25 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Live: nora-r8 201 (R101), ali-r7 402, payments stopped -> maya-r8 503 in 4 ms, started -> 201 (R104). Three decisions, three payments, nothing prepared on either side.
 - By hand, the coordinator killed between phases, and the cost: docs/two-databases.md and docs/two-phase-cost.md.
 - Local setup: payments database on port 5436 (HOTEL_PAYMENTS_PORT=5436), since 5434 is used by the replica on this laptop.
+
+# P12c design notes
+
+## Before
+- Checks: 31 tests, then "Contracts: 3 kept, 0 broken" (34 green).
+
+## What changed
+- The booking is a saga (hotel_booking/api_saga.py): hold the room as Pending, charge the card company under `c-R<n>`, confirm. Progress in `saga_runs`; a refused later step cancels the reservation and frees the Idempotency-Key in the same transaction, then refunds `r-R<n>`. Unfinished runs are driven on at start-up; `stuck` runs wait in the in-tray.
+- Payments became a card company stand-in (accounts, charges in db/payments.sql); two-phase commit is gone (api_commit.py, test_commit.py, tools/commit_cost.py and the decisions table removed).
+- The confirmation goes through an outbox: a row in the confirm transaction, a relay that publishes first and marks second (notifications/outbox.py), a broker stream (notifications/broker.py) and an email service that skips note ids it already handled (notifications/email_service.py, emails table).
+- Special requests carry version vectors (reservations/versions.py): PUT /reservations/{id}/special-request answers 200, 409 VersionStale or 409 EditClash; clashes are kept in the clashes table.
+- Rooms can be taken out of service (rooms.in_service). New answers: 409 RoomWithdrawn, 503 DepositUnconfirmed, 409 BookingInProgress. docs/openapi.yaml 1.6.0.
+- docker-compose.yml: a `broker` service (a second Redis, written to disk on every note).
+
+## After
+- Checks: 45 tests, then "Contracts: 3 kept, 0 broken" (48 green).
+- Live traces: docs/outbox-trace.md, docs/saga-trace.md, docs/clash-report.md. Decision: docs/adr-008-sagas-and-one-database.md (ADR-007 superseded).
+- End state: no unsent outbox rows; the in-tray holds only R103 (Nora, refund refused - left on purpose, she is owed 240 EUR); every balance equals starting balance minus charges plus refunds.
+- Local setup: still no Docker, so the broker ran as the Redis stand-in on port 6381 (saving to disk after every write); the compose broker service was written but not started.
+
+## If the hotel kept its own money
+- The deposit would move back inside one database: booking and deposit in one transaction, and the saga, its in-tray and its refunds would go away.

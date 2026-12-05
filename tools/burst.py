@@ -5,10 +5,9 @@
 
 Every booking is for a different room and night - R7 and R8, one night each, 1 to 15 December -
 so all 30 are legal under P09's exclusion constraint and nothing is refused by the booking rule.
-Whatever is refused here was refused by the notification queue, which is the thing being measured.
-
-Start the app with HOTEL_EMAIL_SECONDS=1 first, so the confirmation sender is as slow as a real
-mail server.
+P10 measured the notification queue here. From P12c there is no queue: each confirmation is an outbox
+row in its booking's own commit, so all 30 are accepted, and the email service sends the emails
+after the bookings have answered - however slow HOTEL_EMAIL_SECONDS makes it.
 """
 from __future__ import annotations
 
