@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.2.0
+  version: 1.3.0
   description: Search free rooms, book a room, cancel a reservation, and see what the searches cost.
 servers:
   - url: http://localhost:5080
@@ -49,6 +49,13 @@ paths:
     post:
       operationId: reserve
       summary: Book a room for a stay
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+          example: k-7f3a
+          description: Made by the client once per booking intention and sent unchanged on every attempt. A repeat with the same key and the same body answers the first 201 again and books nothing; without the header the endpoint behaves as before.
       requestBody:
         required: true
         content:
@@ -68,6 +75,9 @@ paths:
         "409":
           $ref: "#/components/responses/Problem"
           description: Unavailable when the room is booked for at least one night of the stay.
+        "422":
+          $ref: "#/components/responses/Problem"
+          description: IdempotencyKeyReused when the Idempotency-Key was already used for a different request.
   /reservations/{id}:
     delete:
       operationId: cancel

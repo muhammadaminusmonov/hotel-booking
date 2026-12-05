@@ -34,3 +34,12 @@ CREATE TABLE reservations (
 CREATE SEQUENCE reservation_ids START 101;
 
 INSERT INTO rooms (number, type) VALUES ('R7', 'Standard'), ('R8', 'Deluxe');
+
+-- P11 Step 2: one row per booking attempt a client has claimed.
+-- key is the PRIMARY KEY, so a second request carrying it collides here rather than booking again.
+CREATE TABLE idempotency_keys (
+    key            text PRIMARY KEY,
+    request_hash   text NOT NULL,
+    reservation_id text,                -- R101, R102 ... filled in once the booking is made
+    created_at     timestamptz NOT NULL DEFAULT now()   -- keys are deleted after 24 hours
+);

@@ -1,22 +1,22 @@
 """The eight API tests (HTTP in, HTTP out, with the reservations in a list and the cache in a dictionary),
-and the three tests of the confirmation queue (P10).
+the three tests of the confirmation queue (P10), and the four tests of a safe retry (P11).
 
 Run them with the other tests from the hotel-booking folder:  python -m unittest -v
 """
 import threading
 import time
 import unittest
-from contextlib import contextmanager
 from datetime import date
 
 from fastapi.testclient import TestClient
 
 from hotel_booking.api import CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_retry import with_backoff
 from hotel_booking.notifications import Confirmation
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingService, DateRange, Guest, OverlapRejected, Reservation
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import InMemoryIdempotencyStore, InMemoryReservationStore
 from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
@@ -52,9 +52,10 @@ def new_app(slow_step_seconds: float = 0) -> tuple:
     service = BookingService([R7, R8], CountingReservationStore(store, stats), EmailNotificationSender(),
                              slow_step_seconds=slow_step_seconds)
 
-    @contextmanager
-    def unit_of_work():
-        yield service  # a list in memory has nothing to save at the end of a request
+    keys = InMemoryIdempotencyStore()  # one store for the whole test, as one table serves a whole run
+
+    def unit_of_work(work):
+        return work(service, keys)  # a list in memory has nothing to save, and nothing to roll back
 
     return create_app([R7, R8], unit_of_work, stats, AvailabilityCache(InMemoryKeyValueStore())), store
 
@@ -200,6 +201,83 @@ class NotificationQueueTests(unittest.TestCase):
         self.assertEqual(10, counts.completed)
         self.assertEqual(0, counts.queued)
         self.assertEqual(10, slow.sent)
+
+
+class SafeRetryTests(unittest.TestCase):
+    """P11: a booking that is sent twice is made once, and a retry loop knows when to stop."""
+
+    @staticmethod
+    def _book(client: TestClient, key: str, body: dict):
+        """A POST carrying an Idempotency-Key header, as a retry would send it."""
+        return client.post("/reservations", json=body, headers={"Idempotency-Key": key})
+
+    def test_the_same_key_twice_makes_one_booking_and_returns_the_same_id(self):
+        app, store = new_app()
+        client = TestClient(app)
+
+        first = self._book(client, "k-7f3a", MAYA)
+        retry = self._book(client, "k-7f3a", MAYA)  # the first reply never reached Maya's phone
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, retry.status_code)
+        self.assertEqual(first.content, retry.content)
+        self.assertEqual(1, store.count(), "the retry did not book again")
+
+    def test_the_same_key_with_a_different_request_is_refused(self):
+        app, store = new_app()
+        client = TestClient(app)
+
+        self._book(client, "k-7f3a", MAYA)
+        reused = self._book(client, "k-7f3a", {**MAYA, "room": "R8"})  # same key, a different room
+
+        self.assertEqual(422, reused.status_code)
+        self.assertEqual("IdempotencyKeyReused", reused.json()["title"])
+        self.assertEqual(1, store.count(), "the reused key booked nothing")
+
+    def test_two_different_keys_make_two_bookings(self):
+        app, store = new_app()
+        client = TestClient(app)
+
+        maya = self._book(client, "k-7f3a", MAYA)
+        omar = self._book(client, "k-9b21", {**OMAR, "room": "R8"})
+
+        self.assertEqual(201, maya.status_code)
+        self.assertEqual(201, omar.status_code)
+        self.assertEqual(2, store.count(), "two intentions, two bookings")
+
+    def test_the_retry_helper_stops_at_its_deadline(self):
+        attempts = 0
+        slept = 0
+        clock = 0
+        attempt_ms = 0  # how long one attempt takes to fail
+
+        def operation() -> str:
+            nonlocal attempts, clock
+            attempts += 1
+            clock += attempt_ms
+            raise RuntimeError("the server never answered")
+
+        def sleep(ms: int) -> None:
+            nonlocal slept, clock
+            slept += ms
+            clock += ms
+
+        # Always fails, so only the deadline can end it. Waits are fixed at the ceiling and the
+        # sleeping is counted, not done, so the test is fast and exact.
+        with self.assertRaises(RuntimeError) as failure:
+            with_backoff(operation, deadline_ms=1000, wait=lambda ceiling: ceiling, sleep=sleep, now=lambda: clock)
+
+        self.assertEqual("the server never answered", str(failure.exception))
+        self.assertEqual(4, attempts, "waits of 100, 200, 400 fit in 1000 ms; the 800 after the fourth does not")
+        self.assertEqual(700, slept, "100 + 200 + 400, and then it stopped")
+
+        # Now each attempt takes 300 ms to fail: the attempts use up the deadline too.
+        attempts, slept, clock, attempt_ms = 0, 0, 0, 300
+        with self.assertRaises(RuntimeError):
+            with_backoff(operation, deadline_ms=1000, wait=lambda ceiling: ceiling, sleep=sleep, now=lambda: clock)
+
+        self.assertEqual(3, attempts, "ends at 300, 700, 1200; at 1200 the 400 ms wait would pass 1000 ms")
+        self.assertEqual(300, slept, "100 + 200, and then it stopped")
 
 
 if __name__ == "__main__":

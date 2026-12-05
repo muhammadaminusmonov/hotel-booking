@@ -160,3 +160,25 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Email inside the request: 30 bookings 30.5 s, slowest 1.03 s. With the queue: one booking 18 ms; 30 bookings 0.1 s.
 - Bound 10: accepted 11, rejected 19, queued 10; eleven seconds later completed 11, queued 0.
 - Polite stop drained 22 waiting emails (31 accepted = 31 completed); without the drain 7 of 11 were left queued at exit.
+
+# P11 design notes
+
+## Before
+- Checks: 19 tests, then "Contracts: 3 kept, 0 broken" (22 green).
+- Step 1 test (the same key twice makes one booking and returns the same id) asserts two 201s with identical bodies and one stored reservation. Against the P10 app the retry gets 409 Unavailable: P09's rule refuses Maya's retry because R7 is taken - by Maya.
+
+## What changed
+- db/init.sql: table idempotency_keys (key PRIMARY KEY, request_hash, reservation_id, created_at).
+- The unit of work is now one explicit transaction shared by the reservations and the keys; a 2xx answer commits, anything else rolls back. It takes the request's work as a function, because it must see the answer before it commits.
+- A duplicate key (SQLSTATE 23505, caught exactly, inside a savepoint) now means "this request was seen before": do not book, read the stored row and answer with the reservation it names.
+- request_hash = md5 of guestName|guestEmail|room|checkIn|checkOut. Same hash: 201 with the stored booking. Different hash: 422 IdempotencyKeyReused.
+- No Idempotency-Key header: exactly the P10 path.
+- A refused booking releases its key, so a later attempt can try again.
+- Two INSERTs of the same room and nights at once can deadlock inside the exclusion constraint (40P01); the store runs the INSERT once more from its savepoint.
+- hotel_booking/api_retry.py: with_backoff - 100 ms doubling to 3200 ms, full jitter, stops at a deadline measured on a clock that counts the attempts too.
+- docs/openapi.yaml 1.3.0: optional Idempotency-Key header and the 422.
+
+## After
+- Checks: 23 tests, then "Contracts: 3 kept, 0 broken" (26 green).
+- On PostgreSQL: k-7f3a twice -> R101 both times, one row. k-7f3a for R8 -> 422. Three simultaneous requests with one new key -> three 201s, all R103, one row. A refused booking with a key -> 409 and no key row left. No header -> P10 behaviour (409 for R7, 201 for R8).
+- --demo and --race unchanged ("Only one guest has R7.").
