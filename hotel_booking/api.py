@@ -1,4 +1,4 @@
-"""The HTTP API: three endpoints that turn HTTP requests into BookingService calls and back,
+"""The HTTP API: four endpoints that turn HTTP requests into BookingService calls and back,
 and GET /stats with what the searches cost and what the confirmation queue did.
 
 It lives outside the four modules and uses only their public contracts. main.py decides
@@ -13,11 +13,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, Header
+from fastapi import Body, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import ReadAnswer, ReadWork, ReadYourWrites
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (BookingResult, BookingService, DateRange, Guest, IdempotencyStore, Reservation,
                                         ReservationStore)
@@ -33,6 +34,8 @@ UnitOfWork = Callable[[Callable[[BookingService, IdempotencyStore], Response]], 
 FIELDS = ("guestName", "guestEmail", "room", "checkIn", "checkOut")
 BODY_DETAIL = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut."
 DATE_DETAIL = "checkIn and checkOut must be dates such as 2026-11-12."
+# P12: names the database that answered a read, so a reader can see where her answer came from.
+READ_FROM_HEADER = "Hotel-Read-From"
 
 
 class Stats:
@@ -110,6 +113,12 @@ def to_http(result: BookingResult) -> JSONResponse:
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
+def answered(answer: ReadAnswer) -> Response:
+    """P12: the read's answer, with Hotel-Read-From naming the database that gave it."""
+    answer.result.headers[READ_FROM_HEADER] = answer.read_from.value
+    return answer.result
+
+
 def hash_request(guest_name: str, guest_email: str, room: str, check_in: str, check_out: str) -> str:
     """P11: the fingerprint of what this request asked for, so a genuine retry can be told from the
     same key reused for a different booking. MD5 is a fingerprint here, not a protection."""
@@ -117,7 +126,8 @@ def hash_request(guest_name: str, guest_email: str, room: str, check_in: str, ch
     return hashlib.md5(joined.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
-def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache: AvailabilityCache,
+def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own_writes: ReadYourWrites,
+               stats: Stats, cache: AvailabilityCache,
                notification_counts: Callable[[], NotificationCounts] | None = None) -> FastAPI:
     # docs/openapi.yaml is the contract, so FastAPI must not publish one of its own.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -141,7 +151,8 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         return JSONResponse(answer)
 
     @app.get("/rooms/availability")
-    def find_free_rooms(checkIn: str = "", checkOut: str = "", limit: str = "20", after: str = "") -> JSONResponse:
+    def find_free_rooms(request: Request, checkIn: str = "", checkOut: str = "", limit: str = "20",
+                        after: str = "") -> Response:
         check_in, check_out = parse_date(checkIn), parse_date(checkOut)
         if check_in is None or check_out is None:
             return problem(400, "InvalidDates", DATE_DETAIL)
@@ -171,12 +182,28 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
             return page([room for room in rooms if room.number in numbers])
         stats.add("cacheMisses")
 
-        def search(service: BookingService, _keys: IdempotencyStore) -> JSONResponse:
+        def search(service: BookingService) -> JSONResponse:
             free = service.find_free_rooms(stay)
             cache.set(key, ",".join(sorted(room.number for room in free)))
             return page(free)
 
-        return unit_of_work(search)
+        # P12: a search may be a moment old, so it reads the replica - unless this guest has just
+        # written, in which case it reads the primary and caches what the primary says.
+        return answered(reads(own_writes.choose(request), search))
+
+    # P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+    # has just written: she reads the primary, which certainly has her booking.
+    @app.get("/reservations/{reservation_id}")
+    def read_reservation(request: Request, reservation_id: str) -> Response:
+        def find(service: BookingService) -> JSONResponse:
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+            return JSONResponse({"id": found.id, "room": found.room.number,
+                                 "checkIn": found.stay.check_in.isoformat(),
+                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+
+        return answered(reads(own_writes.choose(request), find))
 
     @app.post("/reservations")
     def reserve(body: Any = Body(None),
@@ -220,6 +247,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(book)
         if answer.status_code == 201:
             cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: her next reads go to the primary for a while
         return answer
 
     @app.delete("/reservations/{reservation_id}")
@@ -232,6 +260,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(cancel_reservation)
         if answer.status_code == 204:
             cache.invalidate()  # after the unit of work: the cancel is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: a cancel is a write too
         return answer
 
     return app

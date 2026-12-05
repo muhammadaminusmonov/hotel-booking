@@ -1,17 +1,20 @@
 """The eight API tests (HTTP in, HTTP out, with the reservations in a list and the cache in a dictionary),
-the three tests of the confirmation queue (P10), and the four tests of a safe retry (P11).
+the three tests of the confirmation queue (P10), the four tests of a safe retry (P11), and the four
+tests of reading from a replica (P12).
 
 Run them with the other tests from the hotel-booking folder:  python -m unittest -v
 """
 import threading
 import time
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable
 
 from fastapi.testclient import TestClient
 
-from hotel_booking.api import CountingReservationStore, Stats, create_app
+from hotel_booking.api import READ_FROM_HEADER, CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.api_retry import with_backoff
 from hotel_booking.notifications import Confirmation
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
@@ -45,10 +48,17 @@ class InMemoryKeyValueStore:
         self._values[key] = str(int(self._values.get(key, "0")) + 1)
 
 
-def new_app(slow_step_seconds: float = 0) -> tuple:
-    """The web app with the in-memory store and cache, and the store itself so a test can look inside it."""
+def new_app(slow_step_seconds: float = 0, replica_is_behind: bool = False,
+            clock: Callable[[], datetime] | None = None) -> tuple:
+    """The web app with the in-memory store and cache, and the store itself so a test can look inside it.
+
+    P12: replica_is_behind gives the app a replica that never receives a write - a replica whose
+    replay is paused. Otherwise the replica is the primary's own store: a replica that is never
+    behind, which is what every test before P12 assumes.
+    """
     stats = Stats()
     store = InMemoryReservationStore()
+    replica = InMemoryReservationStore() if replica_is_behind else store
     service = BookingService([R7, R8], CountingReservationStore(store, stats), EmailNotificationSender(),
                              slow_step_seconds=slow_step_seconds)
 
@@ -57,7 +67,15 @@ def new_app(slow_step_seconds: float = 0) -> tuple:
     def unit_of_work(work):
         return work(service, keys)  # a list in memory has nothing to save, and nothing to roll back
 
-    return create_app([R7, R8], unit_of_work, stats, AvailabilityCache(InMemoryKeyValueStore())), store
+    def reads(wanted, work):
+        # A list in memory always answers, so the database asked for is the one that answered.
+        source = store if wanted == ReadFrom.PRIMARY else replica
+        return ReadAnswer(work(BookingService([R7, R8], CountingReservationStore(source, stats),
+                                              EmailNotificationSender())), wanted)
+
+    own_writes = ReadYourWrites(clock or (lambda: datetime.now(timezone.utc)), timedelta(seconds=5))
+    return create_app([R7, R8], unit_of_work, reads, own_writes, stats,
+                      AvailabilityCache(InMemoryKeyValueStore())), store
 
 
 def new_client() -> TestClient:
@@ -278,6 +296,81 @@ class SafeRetryTests(unittest.TestCase):
 
         self.assertEqual(3, attempts, "ends at 300, 700, 1200; at 1200 the 400 ms wait would pass 1000 ms")
         self.assertEqual(300, slept, "100 + 200, and then it stopped")
+
+
+
+# ---------------------------------------------------------------- P12: a replica for reads
+
+class TestClock:
+    """A clock the test moves by hand, for the read-your-writes window."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def read(client: TestClient, path: str, after=None):
+    """A GET that sends back the cookie an earlier answer set, the way a browser would.
+
+    TestClient keeps cookies too, and would send Maya's on every later GET. The jar is emptied
+    first, so the only cookie this GET carries is the one taken from `after`.
+    """
+    client.cookies.clear()
+    cookie = after.headers.get("set-cookie") if after is not None else None
+    return client.get(path, headers={"Cookie": cookie.split(";")[0]} if cookie else {})
+
+
+def answered_by(response) -> str:
+    return response.headers[READ_FROM_HEADER]
+
+
+class ReadReplicaTests(unittest.TestCase):
+    """P12: reads go to the replica, except a guest's own for a few seconds after she writes."""
+
+    def test_a_booking_can_be_read_back(self):
+        client = new_client()
+        client.post("/reservations", json=MAYA)
+
+        found = client.get("/reservations/R101")
+        self.assertEqual(200, found.status_code)
+        self.assertEqual('{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}',
+                         found.text)
+
+        missing = client.get("/reservations/R999")
+        self.assertEqual(404, missing.status_code)
+        self.assertEqual("NotFound", missing.json()["title"])
+
+    def test_a_guest_sees_her_own_booking_while_the_replica_is_behind(self):
+        client = TestClient(new_app(replica_is_behind=True)[0])
+        booked = client.post("/reservations", json=MAYA)
+
+        page = read(client, "/reservations/R101", after=booked)
+
+        self.assertEqual(200, page.status_code, "in Step 3 this is 404: the replica does not have it yet")
+        self.assertEqual("primary", answered_by(page))
+
+    def test_someone_who_has_not_written_reads_the_replica(self):
+        client = TestClient(new_app(replica_is_behind=True)[0])
+        client.post("/reservations", json=MAYA)
+
+        # No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+        page = read(client, "/reservations/R101")
+
+        self.assertEqual(404, page.status_code)
+        self.assertEqual("replica", answered_by(page))
+
+    def test_her_reads_go_back_to_the_replica_when_the_window_ends(self):
+        clock = TestClock()
+        client = TestClient(new_app(replica_is_behind=True, clock=clock)[0])
+        booked = client.post("/reservations", json=MAYA)
+
+        clock.now += timedelta(seconds=4.9)
+        self.assertEqual("primary", answered_by(read(client, "/reservations/R101", after=booked)))
+
+        clock.now += timedelta(seconds=0.2)  # 5.1 s after the booking: the window has ended
+        self.assertEqual("replica", answered_by(read(client, "/reservations/R101", after=booked)))
 
 
 if __name__ == "__main__":

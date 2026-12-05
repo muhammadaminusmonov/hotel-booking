@@ -182,3 +182,24 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"). 
 - Checks: 23 tests, then "Contracts: 3 kept, 0 broken" (26 green).
 - On PostgreSQL: k-7f3a twice -> R101 both times, one row. k-7f3a for R8 -> 422. Three simultaneous requests with one new key -> three 201s, all R103, one row. A refused booking with a key -> 409 and no key row left. No header -> P10 behaviour (409 for R7, 201 for R8).
 - --demo and --race unchanged ("Only one guest has R7.").
+
+# P12 design notes
+
+## Before
+- Checks: 23 tests, then "Contracts: 3 kept, 0 broken" (26 green).
+
+## What changed
+- docker-compose.yml: a `replica` service (postgres:18, `pg_basebackup -R -X stream -S replica` on first start, then follows db), published on `${HOTEL_REPLICA_PORT:-5433}`. On this laptop 5432 is taken, so run with HOTEL_DB_PORT=5433 HOTEL_REPLICA_PORT=5434.
+- db/pg_hba.conf (new): lets the replica ask for the replication stream. db/init.sql: the replication slot `replica`.
+- GET /reservations/{id}: the guest's booking page (find_reservation on the booking service, no new SQL).
+- main.py: a second engine to the replica, and `reads(wanted, work)` - one read, no transaction, falls back to the primary on OperationalError.
+- hotel_booking/api_reads.py: ReadYourWrites. A 201 or 204 sets the cookie `hotel-wrote-at`; for 5 s (HOTEL_READ_YOUR_WRITES_SECONDS) that client's reads go to the primary, everyone else's to the replica. Every read answers `Hotel-Read-From`.
+- docs/openapi.yaml 1.4.0 (and IdempotencyKeyReused added to the Problem titles, missed in P11).
+
+## Why the refresh said 404
+- With the replica's replay paused, Maya's booking was committed on the primary, but her refresh went to the replica, which had not replayed it yet - so the replica truthfully had no R101.
+
+## After
+- Checks: 27 tests, then "Contracts: 3 kept, 0 broken" (30 green).
+- Live, replay paused: booking R102 with the cookie -> 200 from primary; without the cookie -> 404 from replica; with the cookie 6 s later -> 404 from replica. Measurements and the two stop experiments in docs/replica-lag.md.
+- Local setup note: Docker is not installed on this laptop right now, so P12 ran on two local PostgreSQL 16 servers (primary 5433, replica 5435) and a small Redis stand-in. The compose file is written as the practice gives it but was not started here.

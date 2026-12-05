@@ -101,3 +101,7 @@ class BookingService:
     def cancel(self, reservation_id: str) -> bool:
         reservation = self.store.find(reservation_id)
         return reservation is not None and reservation.cancel()
+
+    def find_reservation(self, reservation_id: str) -> Reservation | None:
+        """P12: one reservation, as whichever database this service was given has it."""
+        return self.store.find(reservation_id)

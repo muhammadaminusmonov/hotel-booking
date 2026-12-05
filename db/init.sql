@@ -43,3 +43,7 @@ CREATE TABLE idempotency_keys (
     reservation_id text,                -- R101, R102 ... filled in once the booking is made
     created_at     timestamptz NOT NULL DEFAULT now()   -- keys are deleted after 24 hours
 );
+
+-- P12 Step 1: the replica's place in the primary's memory. The primary keeps every change the
+-- replica has not received yet, so a replica that was stopped for a while can catch up again.
+SELECT pg_create_physical_replication_slot('replica');
